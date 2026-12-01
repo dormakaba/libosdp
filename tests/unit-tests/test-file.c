@@ -290,6 +290,7 @@ struct file_tx_opts {
 	bool cancel_mid_transfer; /* cancel once the transfer is under way */
 	bool restart_from_completion; /* re-submit FILE_TX from its completion */
 	int pd_write_fail_after; /* 0 = PD writes never fail */
+	bool remove_pd_mid_transfer; /* custom: osdp_cp_remove_pd() mid-way */
 };
 
 static bool run_one_file_tx_case(struct test *t, const struct file_tx_opts *opts)
@@ -408,7 +409,7 @@ static bool run_one_file_tx_case(struct test *t, const struct file_tx_opts *opts
 		goto error;
 	}
 
-	if (opts->cancel_mid_transfer) {
+	if (opts->cancel_mid_transfer || opts->remove_pd_mid_transfer) {
 		rc = 0;
 		while (osdp_get_file_tx_status(cp_ctx, 0, &size, &offset) ||
 		       offset == 0) {
@@ -418,6 +419,50 @@ static bool run_one_file_tx_case(struct test *t, const struct file_tx_opts *opts
 				goto error;
 			}
 		}
+	}
+	if (opts->remove_pd_mid_transfer) {
+		/* Custom rule: ops can change after refresh, but not under a
+		 * live transfer. */
+		if (osdp_file_register_ops(cp_ctx, 0, &sender_ops) != -1) {
+			printf(SUB_1 "register_ops accepted mid-transfer\n");
+			goto error;
+		}
+		/* Removing the PD settles everything it owned right here, in
+		 * this call: MP_DONE(ABORTED), then the FILE_TX completion. */
+		if (osdp_cp_remove_pd(cp_ctx, 0) != 0) {
+			printf(SUB_1 "remove_pd refused mid-transfer\n");
+			goto error;
+		}
+		notif = file_tx_notif_snapshot();
+		if (notif.count != 1 ||
+		    notif.arg1 != OSDP_MP_OUTCOME_ABORTED ||
+		    test_completion_count(&g_compl) != 1 ||
+		    test_completion_id(&g_compl) != OSDP_CMD_FILE_TX ||
+		    test_completion_status(&g_compl) !=
+			    OSDP_COMPLETION_FAILED) {
+			printf(SUB_1 "remove: done=%d outcome=%d compl=%d "
+			       "id=%d status=%d\n", notif.count, notif.arg1,
+			       test_completion_count(&g_compl),
+			       test_completion_id(&g_compl),
+			       test_completion_status(&g_compl));
+			goto error;
+		}
+		if (TEST_LOCKED_READ(sender_data.fd) != 0) {
+			printf(SUB_1 "remove: CP file left open\n");
+			goto error;
+		}
+		if (osdp_get_file_tx_status(cp_ctx, 0, &size, &offset) != -1) {
+			printf(SUB_1 "remove: transfer status still reported\n");
+			goto error;
+		}
+		result = true;
+		printf(SUB_1 "%s: settled by remove as expected\n",
+		       opts->label);
+		unlink(SEND_FILE);
+		unlink(REC_FILE);
+		goto error; /* common cleanup */
+	}
+	if (opts->cancel_mid_transfer) {
 		/* Cancelling a type that is not running must be refused, so a
 		 * 0 below means the file engine really took the request. */
 		if (osdp_cp_cancel(cp_ctx, 0, OSDP_MP_MSG_BIOREAD) == 0) {
@@ -649,6 +694,25 @@ void run_file_tx_cancel_tests(struct test *t)
 	};
 
 	TEST_CASE(t, "file_tx_cancel", run_one_file_tx_case(t, &opts));
+}
+
+void run_file_tx_remove_pd_tests(struct test *t)
+{
+	/* v4.0.0-custom: the PD is removed while its transfer runs. */
+	struct file_tx_opts opts = {
+		.label = "PD removed mid-transfer",
+		.expected_outcome = OSDP_MP_OUTCOME_ABORTED,
+		.wait_deciseconds = 300, /* 30s */
+		.remove_pd_mid_transfer = true,
+	};
+
+#ifndef OPT_OSDP_STATIC
+	TEST_CASE(t, "file_tx_remove_pd", run_one_file_tx_case(t, &opts));
+#else
+	/* osdp_cp_remove_pd() is unsupported here */
+	ARG_UNUSED(t);
+	ARG_UNUSED(opts);
+#endif
 }
 
 void run_file_tx_pd_write_fail_tests(struct test *t)
@@ -1001,8 +1065,9 @@ void run_file_tx_empty_file_tests(struct test *t)
 }
 
 /*
- * File ops are part of setup: a transfer can only be under way once the
- * context has been refreshed, so after that the ops are fixed.
+ * v4.0.0-custom: file ops may be (re-)registered after the first refresh so a
+ * PD added at runtime can get them; only a running transfer pins them (see
+ * file_register_ops_refused_during_transfer).
  */
 static bool file_register_ops_setup_only(struct test *t)
 {
@@ -1015,7 +1080,7 @@ static bool file_register_ops_setup_only(struct test *t)
 		.close = empty_fops_close,
 	};
 
-	printf("\nBegin file transfer test: register ops before refresh\n");
+	printf("\nBegin file transfer test: register ops before/after refresh\n");
 
 	if (test_setup_devices(t, &cp_ctx, &pd_ctx)) {
 		printf(SUB_1 "Failed to setup devices!\n");
@@ -1028,9 +1093,9 @@ static bool file_register_ops_setup_only(struct test *t)
 	}
 	osdp_cp_refresh(cp_ctx);
 	osdp_pd_refresh(pd_ctx);
-	if (osdp_file_register_ops(cp_ctx, 0, &ops) != -1 ||
-	    osdp_file_register_ops(pd_ctx, 0, &ops) != -1) {
-		printf(SUB_1 "register accepted after the first refresh\n");
+	if (osdp_file_register_ops(cp_ctx, 0, &ops) != 0 ||
+	    osdp_file_register_ops(pd_ctx, 0, &ops) != 0) {
+		printf(SUB_1 "register refused after the first refresh\n");
 		goto teardown;
 	}
 	result = true;

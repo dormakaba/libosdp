@@ -112,6 +112,11 @@ public:
 		return osdp_cp_add_pd(_ctx, num_pd, info);
 	}
 
+	int remove_pd(int pd)
+	{
+		return osdp_cp_remove_pd(_ctx, pd);
+	}
+
 	void refresh()
 	{
 		osdp_cp_refresh(_ctx);

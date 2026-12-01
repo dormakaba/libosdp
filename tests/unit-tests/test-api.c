@@ -120,6 +120,16 @@ int test_api_cp_add_pd(osdp_t *ctx, int num_pd, const osdp_pd_info_t *info)
 	return rc;
 }
 
+int test_api_cp_remove_pd(osdp_t *ctx, int pd)
+{
+	int rc;
+
+	test_api_lock();
+	rc = (osdp_cp_remove_pd)(ctx, pd);
+	test_api_unlock();
+	return rc;
+}
+
 int test_api_cp_enable_pd(osdp_t *ctx, int pd)
 {
 	int rc;

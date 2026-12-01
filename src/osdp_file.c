@@ -655,8 +655,17 @@ int osdp_file_register_ops(osdp_t *ctx, int pd_idx,
 	input_check(ctx, pd_idx);
 	input_check_not_tearing_down(ctx);
 	input_check_not_running(ctx);
-	input_check_not_sealed(ctx);
+	/*
+	 * Custom: allowed after the first refresh so a PD added at runtime can
+	 * get its ops, but never under a live transfer (re-registering resets
+	 * the engine state).
+	 */
 	struct osdp_pd *pd = osdp_to_pd(ctx, pd_idx);
+
+	if (osdp_file_tx_is_active(pd)) {
+		LOG_PRINT("File ops cannot change during a transfer");
+		return -1;
+	}
 
 	if (!pd->file) {
 #ifdef OPT_OSDP_STATIC

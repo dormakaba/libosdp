@@ -373,6 +373,7 @@ int test_api_cp_flush_commands(osdp_t *ctx, int pd);
 int test_api_pd_flush_events(osdp_t *ctx);
 int test_api_cp_cancel(osdp_t *ctx, int pd, enum osdp_mp_msg_type what);
 int test_api_cp_add_pd(osdp_t *ctx, int num_pd, const osdp_pd_info_t *info);
+int test_api_cp_remove_pd(osdp_t *ctx, int pd);
 int test_api_cp_enable_pd(osdp_t *ctx, int pd);
 int test_api_cp_disable_pd(osdp_t *ctx, int pd);
 bool test_api_cp_is_pd_enabled(const osdp_t *ctx, int pd);
@@ -411,6 +412,7 @@ int test_api_cp_get_pd_id(const osdp_t *ctx, int pd, struct osdp_pd_id *id);
 #define osdp_pd_flush_events(...)     test_api_pd_flush_events(__VA_ARGS__)
 #define osdp_cp_cancel(...)	      test_api_cp_cancel(__VA_ARGS__)
 #define osdp_cp_add_pd(...)	      test_api_cp_add_pd(__VA_ARGS__)
+#define osdp_cp_remove_pd(...)	      test_api_cp_remove_pd(__VA_ARGS__)
 #define osdp_cp_enable_pd(...)	      test_api_cp_enable_pd(__VA_ARGS__)
 #define osdp_cp_disable_pd(...)	      test_api_cp_disable_pd(__VA_ARGS__)
 #define osdp_cp_is_pd_enabled(...)    test_api_cp_is_pd_enabled(__VA_ARGS__)
@@ -455,6 +457,7 @@ void run_file_tx_pd_keep_alive_tests(struct test *t);
 void run_file_tx_pd_abort_status_tests(struct test *t);
 void run_file_tx_empty_file_tests(struct test *t);
 void run_file_register_ops_setup_only_tests(struct test *t);
+void run_file_tx_remove_pd_tests(struct test *t);
 void run_file_rx_reject_paths_tests(struct test *t);
 void run_file_rx_finalize_tests(struct test *t);
 void run_multipart_tests(struct test *t);

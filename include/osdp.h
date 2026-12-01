@@ -2327,10 +2327,12 @@ osdp_t *osdp_cp_setup(const struct osdp_channel *channel, int num_pd,
 /**
  * @brief Adds more PD devices in the CP control list.
  *
- * This is part of setting up the CP: call it after osdp_cp_setup() and before
- * the first osdp_cp_refresh(). Once the CP has been refreshed, its PD list is
- * fixed and this call fails; use osdp_cp_disable_pd() and osdp_cp_enable_pd()
- * to take PDs out of service and bring them back at runtime.
+ * v4.0.0-custom: unlike upstream, this may also be called after the first
+ * osdp_cp_refresh() to add PDs at runtime (serialized with refresh, like every
+ * other call). The PD array is reallocated, so pointers into it are not
+ * stable, but PD indices of existing PDs do not change. Register file ops for
+ * the new PD with osdp_file_register_ops() afterwards. See also
+ * osdp_cp_remove_pd().
  *
  * @param ctx OSDP context
  * @param num_pd Number of PDs connected to this CP. The `osdp_pd_info_t *` is
@@ -2338,12 +2340,36 @@ osdp_t *osdp_cp_setup(const struct osdp_channel *channel, int num_pd,
  * @param info Pointer to info struct populated by application.
  *
  * @retval 0 on success
- * @retval -1 on failure, including when called after the first
- * osdp_cp_refresh(), from inside one of this context's callbacks or during its
- * teardown (see osdp_cp_refresh())
+ * @retval -1 on failure, including when called from inside one of this
+ * context's callbacks or during its teardown (see osdp_cp_refresh())
  */
 OSDP_EXPORT
 int osdp_cp_add_pd(osdp_t *ctx, int num_pd, const osdp_pd_info_t *info);
+
+/**
+ * @brief Remove a PD from the CP control list by index. (v4.0.0-custom)
+ *
+ * Every command still queued for the PD, the one in flight and any operation
+ * it was running (file transfer, PIV, biometrics, TRS) complete with
+ * @ref OSDP_COMPLETION_ABORTED; a running file transfer also reports
+ * OSDP_NOTIFICATION_MP_DONE with OSDP_MP_OUTCOME_ABORTED and has its close()
+ * op called. The PD's memory is wiped and freed, and the PDs after it move
+ * down one index, so the application must renumber the PD indices it holds.
+ *
+ * In this custom build osdp_cp_add_pd() and osdp_file_register_ops() are
+ * also accepted after the first refresh, so PDs can be added and removed at
+ * runtime. Like every other call, this one must be serialized with refresh.
+ *
+ * @param ctx OSDP context
+ * @param pd_idx 0-based index of the PD to remove
+ *
+ * @retval 0 on success
+ * @retval -1 on failure: invalid index, allocation failure, called from
+ * inside a callback or during teardown, or an OPT_OSDP_STATIC build (not
+ * supported there)
+ */
+OSDP_EXPORT
+int osdp_cp_remove_pd(osdp_t *ctx, int pd_idx);
 
 /**
  * @brief Periodic refresh method. Must be called by the application at least
@@ -3069,16 +3095,17 @@ struct osdp_file_ops {
  * @brief Register a global file operations struct with OSDP. Both CP and PD
  * modes should have done so already before CP can sending a OSDP_CMD_FILE_TX.
  *
- * Setup only: call it before the first osdp_cp_refresh() or osdp_pd_refresh();
- * it returns -1 afterwards. Swap files from inside the registered ops instead,
- * keyed on the file ID that open() receives.
+ * v4.0.0-custom: unlike upstream, this may also be called after the first
+ * refresh (so a PD added at runtime can get its ops), but not while a file
+ * transfer is running on that PD. Prefer swapping files from inside the
+ * registered ops, keyed on the file ID that open() receives.
  *
  * @param ctx OSDP context
  * @param pd PD number in case of CP. This param is ignored in PD mode
  * @param ops Populated file operations struct
  *
- * @retval 0 on success. -1 on errors, including when called after the first
- * refresh, from inside one of this context's callbacks or during its teardown
+ * @retval 0 on success. -1 on errors, including when called during a running
+ * transfer, from inside one of this context's callbacks or during its teardown
  * (see osdp_cp_refresh()).
  */
 OSDP_EXPORT

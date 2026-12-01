@@ -208,11 +208,12 @@ static bool test_pd_disable_enable()
 	return true;
 }
 
+#ifndef OPT_OSDP_STATIC
 /*
- * PDs can be added between setup and the first refresh -- a CP set up with
- * none and filled in afterwards -- but not once the CP has been refreshed.
+ * v4.0.0-custom: PDs can be added after the first refresh too. A refreshed CP
+ * takes a second PD, which gets the next index and a usable file-ops slot.
  */
-static bool test_add_pd_only_before_first_refresh(struct test *t)
+static bool test_add_pd_after_first_refresh(struct test *t)
 {
 	osdp_pd_info_t first = {
 		.baud_rate = 9600,
@@ -222,10 +223,11 @@ static bool test_add_pd_only_before_first_refresh(struct test *t)
 		.baud_rate = 9600,
 		.address = 102,
 	};
+	struct osdp_file_ops ops = { 0 };
 	osdp_t *cp, *harness_cp, *harness_pd;
 	bool result = false;
 
-	printf(SUB_2 "testing add_pd before and after the first refresh\n");
+	printf(SUB_2 "testing add_pd after the first refresh\n");
 
 	if (test_setup_devices(t, &harness_cp, &harness_pd)) {
 		printf(SUB_2 "Failed to setup devices!\n");
@@ -243,12 +245,178 @@ static bool test_add_pd_only_before_first_refresh(struct test *t)
 		goto out;
 	}
 	osdp_cp_refresh(cp);
-	if (osdp_cp_add_pd(cp, 1, &second) != -1) {
-		printf(SUB_2 "add_pd accepted after the first refresh\n");
+	if (osdp_cp_add_pd(cp, 1, &second) != 0) {
+		printf(SUB_2 "add_pd refused after the first refresh\n");
 		goto out;
 	}
-	if (TO_OSDP(cp)->_num_pd != 1) {
-		printf(SUB_2 "%d PDs, want 1\n", TO_OSDP(cp)->_num_pd);
+	if (TO_OSDP(cp)->_num_pd != 2 || TO_OSDP(cp)->pd[1].address != 102 ||
+	    TO_OSDP(cp)->pd[1].idx != 1) {
+		printf(SUB_2 "PD list not as expected after add\n");
+		goto out;
+	}
+	if (osdp_file_register_ops(cp, 1, &ops) != 0) {
+		printf(SUB_2 "file ops refused for a runtime-added PD\n");
+		goto out;
+	}
+	osdp_cp_refresh(cp);
+	result = true;
+out:
+	osdp_cp_teardown(cp);
+out_harness:
+	osdp_cp_teardown(harness_cp);
+	osdp_pd_teardown(harness_pd);
+	return result;
+}
+
+/*
+ * osdp_cp_remove_pd() argument checks and removal down to zero PDs and back,
+ * with no traffic involved.
+ */
+static bool test_remove_pd_basic(struct test *t)
+{
+	osdp_pd_info_t info[3] = {
+		{ .baud_rate = 9600, .address = 101 },
+		{ .baud_rate = 9600, .address = 102 },
+		{ .baud_rate = 9600, .address = 103 },
+	};
+	osdp_t *cp, *harness_cp, *harness_pd;
+	struct osdp *c;
+	bool result = false;
+
+	printf(SUB_2 "testing remove_pd bookkeeping\n");
+
+	if (test_setup_devices(t, &harness_cp, &harness_pd)) {
+		printf(SUB_2 "Failed to setup devices!\n");
+		return false;
+	}
+	cp = osdp_cp_setup(&TO_OSDP(harness_cp)->channel, 3, info);
+	if (cp == NULL) {
+		printf(SUB_2 "cp setup failed\n");
+		goto out_harness;
+	}
+	c = TO_OSDP(cp);
+	osdp_cp_refresh(cp);
+
+	if (osdp_cp_remove_pd(cp, 3) != -1 || osdp_cp_remove_pd(cp, -1) != -1) {
+		printf(SUB_2 "invalid index accepted\n");
+		goto out;
+	}
+	/* Middle: 101, 103 remain and are renumbered */
+	if (osdp_cp_remove_pd(cp, 1) != 0 || c->_num_pd != 2 ||
+	    c->pd[0].address != 101 || c->pd[1].address != 103 ||
+	    c->pd[0].idx != 0 || c->pd[1].idx != 1) {
+		printf(SUB_2 "remove of the middle PD left a bad list\n");
+		goto out;
+	}
+	osdp_cp_refresh(cp);
+	/* First, then last: down to zero PDs */
+	if (osdp_cp_remove_pd(cp, 0) != 0 || c->_num_pd != 1 ||
+	    c->pd[0].address != 103 || c->pd[0].idx != 0) {
+		printf(SUB_2 "remove of the first PD left a bad list\n");
+		goto out;
+	}
+	osdp_cp_refresh(cp);
+	if (osdp_cp_remove_pd(cp, 0) != 0 || c->_num_pd != 0 ||
+	    c->pd != NULL || c->_current_pd != NULL) {
+		printf(SUB_2 "remove of the last PD left a bad context\n");
+		goto out;
+	}
+	osdp_cp_refresh(cp); /* must be a no-op with no PDs */
+	if (osdp_cp_remove_pd(cp, 0) != -1) {
+		printf(SUB_2 "remove on an empty CP accepted\n");
+		goto out;
+	}
+	/* And grow again from empty */
+	if (osdp_cp_add_pd(cp, 1, &info[1]) != 0 || c->_num_pd != 1 ||
+	    c->pd[0].address != 102) {
+		printf(SUB_2 "add_pd after removing every PD failed\n");
+		goto out;
+	}
+	osdp_cp_refresh(cp);
+	result = true;
+out:
+	osdp_cp_teardown(cp);
+out_harness:
+	osdp_cp_teardown(harness_cp);
+	osdp_pd_teardown(harness_pd);
+	return result;
+}
+
+static struct test_completion g_remove_compl;
+
+/*
+ * Commands queued for a PD that is removed complete ABORTED, so the app gets
+ * its memory back; nothing is left outstanding.
+ */
+static bool test_remove_pd_aborts_queued_commands(struct test *t)
+{
+	osdp_pd_info_t info[2] = {
+		{ .baud_rate = 9600, .address = 101 },
+		{ .baud_rate = 9600, .address = 102 },
+	};
+	struct osdp_cmd cmd = {
+		.id = OSDP_CMD_BUZZER,
+		.buzzer = {
+			.control_code = 1,
+			.on_count = 10,
+			.off_count = 10,
+			.rep_count = 1,
+		},
+	};
+	osdp_t *cp, *harness_cp, *harness_pd;
+	struct osdp_cmd *pooled[3];
+	struct osdp_pd *pd;
+	int i, before;
+	bool result = false;
+
+	printf(SUB_2 "testing remove_pd aborts queued commands\n");
+
+	if (test_setup_devices(t, &harness_cp, &harness_pd)) {
+		printf(SUB_2 "Failed to setup devices!\n");
+		return false;
+	}
+	cp = osdp_cp_setup(&TO_OSDP(harness_cp)->channel, 2, info);
+	if (cp == NULL) {
+		printf(SUB_2 "cp setup failed\n");
+		goto out_harness;
+	}
+	test_completion_reset(&g_remove_compl);
+	osdp_cp_set_command_completion_callback(cp, test_cmd_completion_cb,
+						&g_remove_compl);
+	before = test_alloc_outstanding();
+
+	/*
+	 * Nothing answers on this channel, so the PD never comes online and
+	 * submit would refuse. Queue directly, the way submit would, to see
+	 * what remove does with the queue.
+	 */
+	pd = &TO_OSDP(cp)->pd[1];
+	for (i = 0; i < 3; i++) {
+		pooled[i] = test_cmd_dup(&cmd);
+		if (pooled[i] == NULL) {
+			printf(SUB_2 "cmd pool exhausted\n");
+			goto out;
+		}
+		queue_enqueue(&pd->cmd_queue,
+			      (queue_node_t *)&pooled[i]->_node);
+	}
+
+	if (osdp_cp_remove_pd(cp, 1) != 0) {
+		printf(SUB_2 "remove_pd failed\n");
+		goto out;
+	}
+	if (test_completion_count(&g_remove_compl) != 3 ||
+	    test_completion_status(&g_remove_compl) != OSDP_COMPLETION_ABORTED ||
+	    test_completion_id(&g_remove_compl) != OSDP_CMD_BUZZER) {
+		printf(SUB_2 "completions: count %d status %d id %d\n",
+		       test_completion_count(&g_remove_compl),
+		       test_completion_status(&g_remove_compl),
+		       test_completion_id(&g_remove_compl));
+		goto out;
+	}
+	if (test_alloc_outstanding() != before) {
+		printf(SUB_2 "%d commands not returned\n",
+		       test_alloc_outstanding() - before);
 		goto out;
 	}
 	result = true;
@@ -259,6 +427,123 @@ out_harness:
 	osdp_pd_teardown(harness_pd);
 	return result;
 }
+
+/*
+ * Live link: a real PD at 101 keeps working while phantom PDs are added in
+ * front of and behind it and then removed again, all with refresh running.
+ */
+static bool test_add_remove_pd_with_live_link(struct test *t)
+{
+	osdp_pd_info_t ghost_a = { .baud_rate = 9600, .address = 110 };
+	osdp_pd_info_t ghost_b = { .baud_rate = 9600, .address = 111 };
+	osdp_t *cp, *pd;
+	int cp_runner = -1, pd_runner = -1;
+	bool result = false;
+	struct osdp_cmd cmd = {
+		.id = OSDP_CMD_BUZZER,
+		.buzzer = {
+			.control_code = 1,
+			.on_count = 10,
+			.off_count = 10,
+			.rep_count = 1,
+		},
+	};
+
+	printf(SUB_2 "testing add/remove with a live link\n");
+
+	if (test_setup_devices(t, &cp, &pd)) {
+		printf(SUB_2 "Failed to setup devices!\n");
+		return false;
+	}
+	cp_runner = async_runner_start(cp, osdp_cp_refresh);
+	pd_runner = async_runner_start(pd, osdp_pd_refresh);
+	if (cp_runner < 0 || pd_runner < 0) {
+		printf(SUB_2 "Failed to start runners\n");
+		goto out;
+	}
+	if (!test_wait_for_online(cp, 0, 10)) {
+		printf(SUB_2 "PD did not come online\n");
+		goto out;
+	}
+
+	/* Add one behind the live PD while it is being polled */
+	if (osdp_cp_add_pd(cp, 1, &ghost_a) != 0) {
+		printf(SUB_2 "runtime add_pd failed\n");
+		goto out;
+	}
+	if (!test_submit_command(cp, 0, &cmd)) {
+		printf(SUB_2 "submit to live PD failed after add\n");
+		goto out;
+	}
+	usleep(500 * 1000);
+	if (!test_wait_for_online(cp, 0, 5)) {
+		printf(SUB_2 "live PD dropped after add\n");
+		goto out;
+	}
+
+	/* Add a second ghost, then remove the ghosts one by one; the live PD
+	 * keeps index 0 throughout. */
+	if (osdp_cp_add_pd(cp, 1, &ghost_b) != 0) {
+		printf(SUB_2 "second runtime add_pd failed\n");
+		goto out;
+	}
+	if (osdp_cp_remove_pd(cp, 1) != 0 ||
+	    TEST_LOCKED_READ(TO_OSDP(cp)->pd[1].address) != 111) {
+		printf(SUB_2 "remove of ghost A failed\n");
+		goto out;
+	}
+	if (!test_submit_command(cp, 0, &cmd)) {
+		printf(SUB_2 "submit to live PD failed after remove\n");
+		goto out;
+	}
+	if (osdp_cp_remove_pd(cp, 1) != 0 ||
+	    TEST_LOCKED_READ(TO_OSDP(cp)->_num_pd) != 1) {
+		printf(SUB_2 "remove of ghost B failed\n");
+		goto out;
+	}
+	usleep(500 * 1000);
+	if (!test_wait_for_online(cp, 0, 5)) {
+		printf(SUB_2 "live PD dropped after remove\n");
+		goto out;
+	}
+
+	/* Remove the live PD itself, then add it back: it comes online again */
+	if (osdp_cp_remove_pd(cp, 0) != 0) {
+		printf(SUB_2 "remove of the live PD failed\n");
+		goto out;
+	}
+	{
+		uint8_t scbk[16];
+		osdp_pd_info_t again = {
+			.baud_rate = 9600,
+			.address = 101,
+			.scbk = scbk,
+		};
+
+		test_api_lock();
+		memcpy(scbk, TO_OSDP(pd)->pd->sc.scbk, sizeof(scbk));
+		test_api_unlock();
+		if (osdp_cp_add_pd(cp, 1, &again) != 0) {
+			printf(SUB_2 "re-add of the live PD failed\n");
+			goto out;
+		}
+	}
+	if (!test_wait_for_online(cp, 0, 10)) {
+		printf(SUB_2 "re-added PD did not come back online\n");
+		goto out;
+	}
+	result = true;
+out:
+	if (cp_runner >= 0)
+		async_runner_stop(cp_runner);
+	if (pd_runner >= 0)
+		async_runner_stop(pd_runner);
+	osdp_cp_teardown(cp);
+	osdp_pd_teardown(pd);
+	return result;
+}
+
+#endif /* OPT_OSDP_STATIC */
 
 #ifndef OPT_OSDP_LOG_MINIMAL
 struct reshape_reenter {
@@ -371,8 +656,18 @@ void run_hotplug_tests(struct test *t)
 	/* Teardown test environment */
 	teardown_test_environment();
 
-	TEST_CASE(t, "add_pd_only_before_first_refresh",
-		  test_add_pd_only_before_first_refresh(t));
+#ifndef OPT_OSDP_STATIC
+	/* v4.0.0-custom runtime add/remove. Not in the static lane: remove is
+	 * unsupported there, and these fixtures set up a second CP, which
+	 * shares (and wipes) the harness CP's single static context. */
+	TEST_CASE(t, "add_pd_after_first_refresh",
+		  test_add_pd_after_first_refresh(t));
+	TEST_CASE(t, "remove_pd_basic", test_remove_pd_basic(t));
+	TEST_CASE(t, "remove_pd_aborts_queued_commands",
+		  test_remove_pd_aborts_queued_commands(t));
+	TEST_CASE(t, "add_remove_pd_with_live_link",
+		  test_add_remove_pd_with_live_link(t));
+#endif
 #ifndef OPT_OSDP_LOG_MINIMAL
 	TEST_CASE(t, "add_pd_from_add_pd_log_is_refused",
 		  test_add_pd_from_add_pd_log_is_refused(t));

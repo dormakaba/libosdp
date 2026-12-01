@@ -2946,6 +2946,9 @@ static int cp_add_pd(struct osdp *ctx, int num_pd, const osdp_pd_info_t *info_li
 	struct osdp_pd *old_pd_array, *new_pd_array, *pd;
 	const osdp_pd_info_t *info;
 	const uint8_t *scbk;
+	/* PDs can be added while the CP is running (custom); keep refresh on
+	 * the PD it was serving so an exchange in flight is not cut off. */
+	int cur_idx = ctx->_current_pd ? ctx->_current_pd->idx : 0;
 
 	assert(num_pd);
 	assert(info_list);
@@ -3010,7 +3013,7 @@ static int cp_add_pd(struct osdp *ctx, int num_pd, const osdp_pd_info_t *info_li
 			osdp_packet_capture_init(pd);
 		}
 	}
-	SET_CURRENT_PD(ctx, 0);
+	SET_CURRENT_PD(ctx, cur_idx);
 	for (i = 0; i < old_num_pd; i++) {
 		osdp_engines_rebind(osdp_to_pd(ctx, i));
 	}
@@ -3082,7 +3085,7 @@ int osdp_cp_add_pd(osdp_t *ctx, int num_pd, const osdp_pd_info_t *info)
 	input_check(ctx);
 	input_check_not_tearing_down(ctx);
 	input_check_not_running(ctx);
-	input_check_not_sealed(ctx);
+	/* Custom: no input_check_not_sealed(); PDs may be added at runtime. */
 	struct osdp *cp_ctx = TO_OSDP(ctx);
 	int rc;
 
@@ -3101,6 +3104,127 @@ int osdp_cp_add_pd(osdp_t *ctx, int num_pd, const osdp_pd_info_t *info)
 
 	LOG_PRINT("Added %d PDs; TotalPDs:%d", num_pd, cp_ctx->_num_pd);
 	return 0;
+}
+
+#ifndef OPT_OSDP_STATIC
+/*
+ * Settle and release everything one PD owns, the way osdp_cp_teardown() does
+ * for each PD, except that running engines are aborted through their normal
+ * terminal path so the app's file close() runs and MP_DONE is reported.
+ */
+static void cp_release_pd(struct osdp_pd *pd)
+{
+	struct osdp *ctx = pd_to_osdp(pd);
+
+	if (cp_phy_bus_is_busy(pd) && ctx->channel.flush) {
+		/* A reply to this PD may still be on its way; drop it so the
+		 * next PD on the bus does not read it. */
+		ctx->channel.flush(ctx->channel.data);
+	}
+
+	cp_drain_queue(pd, OSDP_COMPLETION_ABORTED);
+	osdp_engines_abort(pd);
+	if (pd->engine_cmd) {
+		const struct osdp_cmd *ecmd = pd->engine_cmd;
+
+		pd->engine_cmd = NULL;
+		cp_complete_engine_cmd(pd, ecmd, OSDP_COMPLETION_ABORTED);
+	}
+	cp_trs_settle_answer(pd, OSDP_COMPLETION_ABORTED);
+	cp_trs_settle_session(pd, OSDP_COMPLETION_ABORTED);
+	cp_complete_cmd(pd, pd->active_cmd, OSDP_COMPLETION_ABORTED);
+	pd->active_cmd = NULL;
+	cp_complete_cmd(pd, pd->keyset_cmd, OSDP_COMPLETION_ABORTED);
+	pd->keyset_cmd = NULL;
+	/* A completion above may have submitted again to this PD. */
+	while (cp_drain_queue(pd, OSDP_COMPLETION_ABORTED) > 0)
+		;
+
+	if (is_capture_enabled(pd)) {
+		osdp_packet_capture_finish(pd);
+	}
+	osdp_release_wiped(pd->file, sizeof(struct osdp_file));
+	osdp_release_wiped(pd->piv, sizeof(struct osdp_piv));
+	osdp_release_wiped(pd->bio, sizeof(struct osdp_bio));
+#ifdef OPT_OSDP_RX_ZERO_COPY
+	osdp_release_wiped(pd->rx_pkt, sizeof(struct osdp_rx_pkt));
+#else
+	osdp_release_wiped(pd->rx_rb, sizeof(struct osdp_rb));
+#endif
+	pd->file = NULL;
+	pd->piv = NULL;
+	pd->bio = NULL;
+}
+#endif /* OPT_OSDP_STATIC */
+
+int osdp_cp_remove_pd(osdp_t *ctx, int pd_idx)
+{
+	input_check(ctx, pd_idx);
+	input_check_not_tearing_down(ctx);
+	input_check_not_running(ctx);
+	struct osdp *cp_ctx = TO_OSDP(ctx);
+#ifdef OPT_OSDP_STATIC
+	/* Static rx/file/piv/bio slots are keyed on the PD index, so PDs
+	 * cannot be shifted down; not supported in this build. */
+	ARG_UNUSED(cp_ctx);
+	LOG_PRINT("osdp_cp_remove_pd() is not supported with OPT_OSDP_STATIC");
+	return -1;
+#else
+	struct osdp_pd *old_pd_array = cp_ctx->pd, *new_pd_array = NULL;
+	int i, old_num_pd = cp_ctx->_num_pd, new_num_pd = old_num_pd - 1;
+	int cur_idx = cp_ctx->_current_pd ? cp_ctx->_current_pd->idx : 0;
+
+	if (new_num_pd > 0) {
+		/* Allocate first: past this point removal cannot fail. */
+		new_pd_array = osdp_calloc(new_num_pd, sizeof(struct osdp_pd));
+		if (new_pd_array == NULL) {
+			LOG_PRINT("Failed to allocate osdp_pd[] for remove");
+			return -1;
+		}
+	}
+
+	/* Completions fire from here; refuse reshaping from inside them. */
+	cp_ctx->running = true;
+	cp_release_pd(osdp_to_pd(cp_ctx, pd_idx));
+	cp_ctx->running = false;
+
+	if (new_num_pd > 0) {
+		if (pd_idx > 0) {
+			memcpy(new_pd_array, old_pd_array,
+			       sizeof(struct osdp_pd) * pd_idx);
+		}
+		if (pd_idx < new_num_pd) {
+			memcpy(new_pd_array + pd_idx, old_pd_array + pd_idx + 1,
+			       sizeof(struct osdp_pd) * (new_num_pd - pd_idx));
+		}
+	}
+
+	cp_ctx->pd = new_pd_array;
+	cp_ctx->_num_pd = new_num_pd;
+	for (i = 0; i < new_num_pd; i++) {
+		new_pd_array[i].idx = i;
+		osdp_engines_rebind(new_pd_array + i);
+	}
+
+	if (new_num_pd == 0) {
+		cp_ctx->_current_pd = NULL;
+	} else {
+		if (cur_idx > pd_idx) {
+			cur_idx--;
+		}
+		if (cur_idx >= new_num_pd) {
+			cur_idx = 0;
+		}
+		SET_CURRENT_PD(cp_ctx, cur_idx);
+	}
+
+	/* The old array holds the SCBKs and session keys of every PD. */
+	osdp_fill_zeros(old_pd_array, sizeof(struct osdp_pd) * old_num_pd);
+	osdp_free(old_pd_array);
+
+	LOG_PRINT("Removed PD %d; TotalPDs:%d", pd_idx, new_num_pd);
+	return 0;
+#endif /* OPT_OSDP_STATIC */
 }
 
 void osdp_cp_teardown(osdp_t *ctx)

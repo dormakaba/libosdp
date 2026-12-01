@@ -645,6 +645,13 @@ static int phy_check_packet(struct osdp_pd *pd, uint8_t *buf, int pkt_len)
 			pd->last_tx_len = 0;
 			sc_deactivate(pd);
 			osdp_trs_pd_reset(pd);
+			/*
+			 * (v4.0.0-custom) A multi-part transfer can not survive
+			 * a link restart either: the CP that restarted has no
+			 * record of it, and a new FILETRANSFER from offset 0
+			 * would be rejected against the stale offset.
+			 */
+			osdp_engines_abort(pd);
 		} else if (comp == pd->seq_number) {
 			/**
 			 * CP re-sent the same command without incrementing the

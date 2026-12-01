@@ -11,6 +11,7 @@
  */
 
 #include "test.h"
+#include "osdp_file.h"
 
 /* These tests push raw bytes into pd->rx_rb and drive osdp_phy_check_packet
  * directly. The ring buffer and byte-stream framer only exist without
@@ -325,6 +326,91 @@ static int test_pd_phy_seq_zero_clears_cache(struct osdp *ctx)
 	}
 	if (p->last_tx_len != 0) {
 		printf("cache not cleared on seq=0 restart\n");
+		return -1;
+	}
+	printf("success!\n");
+	return 0;
+}
+
+/* v4.0.0-custom: a seq=0 restart must also end a file transfer the PD was
+ * receiving. The restarting CP has no record of it, and a fresh transfer from
+ * offset 0 would otherwise be rejected against the stale offset. */
+static int g_restart_close_calls;
+
+static int restart_fops_open(void *arg, int file_id, uint32_t *size)
+{
+	ARG_UNUSED(arg);
+	ARG_UNUSED(file_id);
+	ARG_UNUSED(size);
+	return 0;
+}
+
+static int restart_fops_write(void *arg, const void *buf, uint32_t size,
+			      uint32_t offset)
+{
+	ARG_UNUSED(arg);
+	ARG_UNUSED(buf);
+	ARG_UNUSED(offset);
+	return (int)size;
+}
+
+static int restart_fops_close(void *arg)
+{
+	ARG_UNUSED(arg);
+	g_restart_close_calls++;
+	return 0;
+}
+
+static int test_pd_phy_seq_zero_aborts_file_transfer(struct osdp *ctx)
+{
+	struct osdp_pd *p = osdp_to_pd(ctx, 0);
+	struct osdp_file_ops ops = {
+		.open = restart_fops_open,
+		.write = restart_fops_write,
+		.close = restart_fops_close,
+	};
+	const int hdr = OSDP_MP_HDR_SIZE(OSDP_MP_W32);
+	uint8_t frame[1 + OSDP_MP_HDR_SIZE(OSDP_MP_W32) + 8];
+	uint8_t packet[32];
+	int pkt_len;
+
+	printf(SUB_1 "Testing PD seq=0 restart aborts a running file rx -- ");
+
+	/* osdp_file_register_ops() is setup-only upstream; set up the file
+	 * context the same way it does, the test does not refresh this ctx */
+	if (osdp_file_register_ops((osdp_t *)ctx, 0, &ops) != 0) {
+		printf("register_ops failed\n");
+		return -1;
+	}
+
+	/* first fragment of a 64 byte file: the transfer is now open */
+	frame[0] = 1;
+	osdp_mp_hdr_write(OSDP_MP_W32, 64, 0, 8, frame + 1);
+	memset(frame + 1 + hdr, 0xA5, 8);
+	if (osdp_file_cmd_tx_decode(p, frame, sizeof(frame)) < 0 ||
+	    !osdp_file_tx_is_active(p)) {
+		printf("first fragment not accepted\n");
+		return -1;
+	}
+
+	/* the CP restarts the link */
+	g_restart_close_calls = 0;
+	pd_prime_cached_reply(p, frame, 1, CMD_POLL, 3);
+	pkt_len = pd_test_build_cmd_packet(0x00 /* seq=0 */, CMD_POLL, NULL, 0,
+					   packet, sizeof(packet));
+	if (pkt_len < 0) {
+		printf("failed to build packet\n");
+		return -1;
+	}
+	osdp_rb_push_buf(p->rx_rb, packet, pkt_len);
+	osdp_phy_check_packet(p);
+
+	if (osdp_file_tx_is_active(p)) {
+		printf("transfer still open after seq=0 restart\n");
+		return -1;
+	}
+	if (g_restart_close_calls != 1) {
+		printf("close() called %d times, want 1\n", g_restart_close_calls);
 		return -1;
 	}
 	printf("success!\n");
@@ -687,6 +773,7 @@ void run_pd_phy_tests(struct test *t)
 	DO_TEST(t, test_pd_phy_retransmit_sb_len_past_frame);
 	DO_TEST(t, test_pd_phy_retransmit_sb_len_into_mac);
 	DO_TEST(t, test_pd_phy_seq_zero_clears_cache);
+	DO_TEST(t, test_pd_phy_seq_zero_aborts_file_transfer);
 	DO_TEST(t, test_pd_phy_sc_deactivate_clears_cache);
 	DO_TEST(t, test_pd_phy_sc_setup_clears_cache);
 	DO_TEST(t, test_pd_phy_seq_zero_notifies_sc_down);

@@ -1174,6 +1174,16 @@ enum osdp_notification_type {
 	 * stream while one runs.
 	 */
 	OSDP_NOTIFICATION_TRS_STATUS,
+	/**
+	 * (v4.0.0-custom) The PD answered a command with osdp_NAK. Payload:
+	 * `nak` (@ref osdp_notification_nak). CP mode only.
+	 *
+	 * Fires once per NAK that reaches the command's outcome, that is,
+	 * after a CRC/checksum resend loop gave up. What libosdp does next is
+	 * unchanged: an application-level NAK fails only that command, a
+	 * link-level one (MSG_CHK, SEQ_NUM, SC_UNSUP, SC_COND) resets the link.
+	 */
+	OSDP_NOTIFICATION_NAK,
 	OSDP_NOTIFICATION_SENTINEL /**< Max notification value */
 };
 
@@ -1653,6 +1663,14 @@ struct osdp_notification_trs_status {
 };
 
 /**
+ * @brief Payload for OSDP_NOTIFICATION_NAK. (v4.0.0-custom)
+ */
+struct osdp_notification_nak {
+	uint8_t cmd_id; /**< OSDP command byte that was NAKed (e.g. 0x69 osdp_LED) */
+	uint8_t nak_code; /**< NAK code (enum osdp_pd_nak_code_e) */
+};
+
+/**
  * @brief LibOSDP notification payload.
  *
  * Carries a libosdp-synthesized notification to the application. The same
@@ -1668,6 +1686,7 @@ struct osdp_notification {
 		struct osdp_mp_notification mp; /**< MP_* */
 		struct osdp_pd_id pd_id; /**< PD_ID */
 		struct osdp_notification_trs_status trs_status; /**< TRS_STATUS */
+		struct osdp_notification_nak nak; /**< NAK (v4.0.0-custom) */
 	};
 };
 

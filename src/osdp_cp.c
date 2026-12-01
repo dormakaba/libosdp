@@ -28,6 +28,7 @@ enum osdp_cp_error_e {
 
 static void notify_pd_id(struct osdp_pd *pd);
 static void notify_sc_status(struct osdp_pd *pd);
+static void notify_nak(struct osdp_pd *pd);
 static int cp_drain_queue(struct osdp_pd *pd,
 			  enum osdp_completion_status status);
 
@@ -685,6 +686,7 @@ static int cp_decode_response(struct osdp_pd *pd, uint8_t *buf, int len)
 		}
 		LOG_WRN("PD replied with NAK(%d) for CMD: %s(%02x)",
 			pd->nak_code, osdp_cmd_name(pd->cmd_id), pd->cmd_id);
+		notify_nak(pd);
 		ret = OSDP_CP_ERR_NONE;
 		break;
 	case REPLY_PDID: {
@@ -1812,6 +1814,25 @@ static void notify_trs_status(struct osdp_pd *pd,
 		evt.notif.trs_status.reason = OSDP_TRS_FAIL_NONE;
 		evt.notif.trs_status.nak_code = 0;
 	}
+	ctx->event_callback(ctx->event_callback_arg, pd->idx, &evt);
+	osdp_metrics_report(pd, OSDP_METRIC_EVENT);
+}
+
+/* v4.0.0-custom: report a NAK and its code to the app */
+static void notify_nak(struct osdp_pd *pd)
+{
+	struct osdp *ctx = pd_to_osdp(pd);
+	struct osdp_event evt;
+
+	if (!ctx->event_callback || !is_notifications_enabled(pd)) {
+		return;
+	}
+
+	memset(&evt, 0, sizeof(evt));
+	evt.type = OSDP_EVENT_NOTIFICATION;
+	evt.notif.type = OSDP_NOTIFICATION_NAK;
+	evt.notif.nak.cmd_id = (uint8_t)pd->cmd_id;
+	evt.notif.nak.nak_code = (uint8_t)pd->nak_code;
 	ctx->event_callback(ctx->event_callback_arg, pd->idx, &evt);
 	osdp_metrics_report(pd, OSDP_METRIC_EVENT);
 }

@@ -52,7 +52,13 @@ if (OPT_OSDP_CRYPTO_BACKEND STREQUAL "auto")
 elseif (OPT_OSDP_CRYPTO_BACKEND STREQUAL "openssl")
 	find_package(OpenSSL REQUIRED)
 elseif (OPT_OSDP_CRYPTO_BACKEND STREQUAL "mbedtls")
-	find_package(MbedTLS REQUIRED)
+	# v4.0.0-custom: a parent project that already provides mbedtls (e.g. as
+	# a subproject) defines MbedTLS::mbedcrypto itself; do not search for it.
+	if (TARGET MbedTLS::mbedcrypto)
+		set(MbedTLS_FOUND TRUE)
+	else()
+		find_package(MbedTLS REQUIRED)
+	endif()
 elseif (NOT OPT_OSDP_CRYPTO_BACKEND STREQUAL "tinyaes")
 	message(FATAL_ERROR
 		"OPT_OSDP_CRYPTO_BACKEND must be one of: auto, openssl, mbedtls, tinyaes "

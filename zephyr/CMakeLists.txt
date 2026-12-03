@@ -18,6 +18,12 @@ if (CONFIG_LIBOSDP)
 		#endif /* OSDP_EXPORT_H_ */"
 	)
 
+	# include as <libosdp/osdp.h>.
+	foreach(header osdp.h osdp.hpp)
+		configure_file(${OSDP_ROOT}/include/${header}
+			${CMAKE_CURRENT_BINARY_DIR}/include/libosdp/${header} COPYONLY)
+	endforeach()
+
 	zephyr_interface_library_named(osdp)
 	target_link_libraries(zephyr_interface INTERFACE osdp)
 	target_include_directories(osdp INTERFACE ${OSDP_ROOT}/include)

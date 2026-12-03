@@ -83,6 +83,12 @@ endif()
 set(REPO_ROOT ${CMAKE_SOURCE_DIR})
 configure_file(osdp_config.h.in ${PROJECT_BINARY_DIR}/include/osdp_config.h @ONLY)
 
+# include as <libosdp/osdp.h>.
+foreach(header osdp.h osdp.hpp)
+	configure_file(${PROJECT_SOURCE_DIR}/include/${header}
+		${PROJECT_BINARY_DIR}/include/libosdp/${header} COPYONLY)
+endforeach()
+
 list(APPEND LIB_OSDP_SOURCES
 	${CMAKE_CURRENT_SOURCE_DIR}/osdp_common.c
 	${CMAKE_CURRENT_SOURCE_DIR}/osdp_phy.c
